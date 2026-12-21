@@ -1,0 +1,7 @@
+out_frames/
+all_frames/
+seq/
+*.mp4
+frames.txt
+__pycache__/
+*.pyc

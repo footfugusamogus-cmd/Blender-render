@@ -1,0 +1,270 @@
+name: Parallel Blender Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      blend_file:
+        description: "Path to packed .blend file in repo (e.g. jobs/scene.blend)"
+        required: true
+        type: string
+      start_frame:
+        description: "Start frame"
+        required: true
+        default: "1"
+        type: string
+      end_frame:
+        description: "End frame"
+        required: true
+        default: "1200"
+        type: string
+      fps:
+        description: "Output video FPS"
+        required: false
+        default: "30"
+        type: string
+      samples:
+        description: "Cycles samples (0 = use .blend setting)"
+        required: false
+        default: "0"
+        type: string
+      shards:
+        description: "Number of parallel runners (1-20)"
+        required: false
+        default: "16"
+        type: string
+      blender_version:
+        description: "Blender version (5.3.1 default, or 4.2.3)"
+        required: false
+        default: "5.3.1"
+        type: string
+      output_name:
+        description: "Output MP4 name (without .mp4)"
+        required: false
+        default: "render"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blender-render-${{ github.ref }}-${{ inputs.output_name }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.make_matrix.outputs.matrix }}
+      blend_file: ${{ steps.make_matrix.outputs.blend_file }}
+      start_frame: ${{ steps.make_matrix.outputs.start_frame }}
+      end_frame: ${{ steps.make_matrix.outputs.end_frame }}
+      fps: ${{ steps.make_matrix.outputs.fps }}
+      samples: ${{ steps.make_matrix.outputs.samples }}
+      shards: ${{ steps.make_matrix.outputs.shards }}
+      blender_version: ${{ steps.make_matrix.outputs.blender_version }}
+      output_name: ${{ steps.make_matrix.outputs.output_name }}
+      total_frames: ${{ steps.make_matrix.outputs.total_frames }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Pull Git LFS objects if needed
+        run: |
+          if git lfs version >/dev/null 2>&1; then
+            git lfs pull
+          fi
+
+      - name: Validate inputs and split frames across shards
+        id: make_matrix
+        env:
+          BLEND_FILE: ${{ inputs.blend_file }}
+          START_FRAME: ${{ inputs.start_frame }}
+          END_FRAME: ${{ inputs.end_frame }}
+          FPS: ${{ inputs.fps }}
+          SAMPLES: ${{ inputs.samples }}
+          SHARDS: ${{ inputs.shards }}
+          BLENDER_VERSION: ${{ inputs.blender_version }}
+          OUTPUT_NAME: ${{ inputs.output_name }}
+        run: |
+          python3 scripts/validate_blend_inputs.py --check-file --emit-matrix
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Pull Git LFS objects if needed
+        run: |
+          if git lfs version >/dev/null 2>&1; then
+            git lfs pull
+          fi
+
+      - name: Confirm packed blend is present
+        env:
+          BLEND_FILE: ${{ needs.plan.outputs.blend_file }}
+        run: |
+          python3 scripts/validate_blend_inputs.py \
+            --blend-file "$BLEND_FILE" \
+            --start-frame "${{ needs.plan.outputs.start_frame }}" \
+            --end-frame "${{ needs.plan.outputs.end_frame }}" \
+            --fps "${{ needs.plan.outputs.fps }}" \
+            --samples "${{ needs.plan.outputs.samples }}" \
+            --shards "${{ needs.plan.outputs.shards }}" \
+            --blender-version "${{ needs.plan.outputs.blender_version }}" \
+            --output-name "${{ needs.plan.outputs.output_name }}" \
+            --check-file
+
+      - name: Install Blender runtime libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 \
+            libxkbcommon0 libsm6 libice6
+          if apt-cache show libglib2.0-0t64 >/dev/null 2>&1; then
+            sudo apt-get install -y -qq libglib2.0-0t64
+          else
+            sudo apt-get install -y -qq libglib2.0-0
+          fi
+
+      - name: Cache Blender ${{ needs.plan.outputs.blender_version }}
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-linux-${{ needs.plan.outputs.blender_version }}
+
+      - name: Check cached Blender binary
+        id: blender-bin
+        run: |
+          if [ -x "$HOME/blender/blender" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            "$HOME/blender/blender" --version
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Blender ${{ needs.plan.outputs.blender_version }}
+        if: steps.blender-bin.outputs.present != 'true'
+        env:
+          VER: ${{ needs.plan.outputs.blender_version }}
+        run: |
+          set -euo pipefail
+          MINOR=$(echo "$VER" | cut -d. -f1,2)
+          mkdir -p "$HOME/blender"
+          curl -fL "https://download.blender.org/release/Blender${MINOR}/blender-${VER}-linux-x64.tar.xz" -o /tmp/blender.tar.xz
+          tar -xf /tmp/blender.tar.xz -C "$HOME/blender" --strip-components=1
+          rm -f /tmp/blender.tar.xz
+          test -x "$HOME/blender/blender"
+          "$HOME/blender/blender" --version
+
+      - name: Render frames ${{ matrix.start }}..${{ matrix.end }}
+        env:
+          BLEND_FILE: ${{ needs.plan.outputs.blend_file }}
+          SAMPLES: ${{ needs.plan.outputs.samples }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+        run: |
+          set -euo pipefail
+          mkdir -p out_frames
+          if [ ! -x "$HOME/blender/blender" ]; then
+            echo "Blender binary missing after cache/install" >&2
+            exit 1
+          fi
+          if [ "$SAMPLES" != "0" ]; then
+            "$HOME/blender/blender" -b "$BLEND_FILE" \
+              --python-expr "import bpy, os; bpy.context.scene.cycles.samples = int(os.environ['SAMPLES'])" \
+              -o "$GITHUB_WORKSPACE/out_frames/frame_######" -F PNG \
+              -s "$START" -e "$END" -a
+          else
+            "$HOME/blender/blender" -b "$BLEND_FILE" \
+              -o "$GITHUB_WORKSPACE/out_frames/frame_######" -F PNG \
+              -s "$START" -e "$END" -a
+          fi
+          ls -la out_frames | head -n 20
+          count=$(find out_frames -maxdepth 1 -name 'frame_*.png' | wc -l)
+          expected=$((END - START + 1))
+          if [ "$count" -ne "$expected" ]; then
+            echo "Expected $expected PNG frames, found $count" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.id }}
+          path: out_frames/*.png
+          if-no-files-found: error
+          retention-days: 1
+
+  stitch:
+    needs:
+      - plan
+      - render
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all rendered frame shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          path: all_frames
+          merge-multiple: true
+
+      - name: Stitch PNGs to MP4
+        env:
+          FPS: ${{ needs.plan.outputs.fps }}
+          OUTPUT_NAME: ${{ needs.plan.outputs.output_name }}
+          START_FRAME: ${{ needs.plan.outputs.start_frame }}
+          END_FRAME: ${{ needs.plan.outputs.end_frame }}
+          TOTAL_FRAMES: ${{ needs.plan.outputs.total_frames }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          mkdir -p seq
+          python3 - << 'PY'
+          import os
+          import re
+          import shutil
+          from pathlib import Path
+
+          start = int(os.environ["START_FRAME"])
+          end = int(os.environ["END_FRAME"])
+          expected = int(os.environ["TOTAL_FRAMES"])
+          frames = {}
+          for path in Path("all_frames").rglob("*.png"):
+              match = re.search(r"(\d+)", path.stem)
+              if not match:
+                  raise SystemExit(f"Could not parse frame number from {path}")
+              frames[int(match.group(1))] = path
+          missing = [n for n in range(start, end + 1) if n not in frames]
+          if missing:
+              preview = ", ".join(str(n) for n in missing[:20])
+              raise SystemExit(f"Missing {len(missing)} frames: {preview}")
+          if len(frames) < expected:
+              raise SystemExit(f"Expected {expected} frames, found {len(frames)}")
+          seq = Path("seq")
+          seq.mkdir(exist_ok=True)
+          for index, frame_no in enumerate(range(start, end + 1), start=1):
+              shutil.copy2(frames[frame_no], seq / f"frame_{index:06d}.png")
+          print(f"Prepared {expected} sequential frames for ffmpeg")
+          PY
+          ffmpeg -y -framerate "$FPS" -i seq/frame_%06d.png \
+            -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart \
+            -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" \
+            "${OUTPUT_NAME}.mp4"
+          ls -lh "${OUTPUT_NAME}.mp4"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.plan.outputs.output_name }}-mp4
+          path: ${{ needs.plan.outputs.output_name }}.mp4
+          if-no-files-found: error
+          retention-days: 3
